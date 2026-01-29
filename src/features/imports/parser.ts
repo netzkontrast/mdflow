@@ -6,10 +6,20 @@
  * that properly ignores imports inside code blocks.
  */
 
-import { unified } from 'unified';
+import { unified, type Processor } from 'unified';
 import remarkParse from 'remark-parse';
 import { visit } from 'unist-util-visit';
 import type { Root } from 'mdast';
+// Singleton processor instance
+let _processor: Processor | null = null;
+
+function getProcessor() {
+  if (!_processor) {
+    _processor = unified().use(remarkParse);
+  }
+  return _processor;
+}
+
 import type {
   ImportAction,
   FileImportAction,
@@ -86,25 +96,15 @@ export function findSafeRanges(content: string): Range[] {
     }
   }
 
-  const processor = unified().use(remarkParse);
+  // Reuse the processor instance to avoid expensive initialization
+  const processor = getProcessor();
   const ast = processor.parse(content) as Root;
 
   // Collect all code regions (fenced + inline)
   const codeRegions: Range[] = [];
 
-  // Find fenced/indented code blocks
-  visit(ast, 'code', (node) => {
-    if (node.position?.start.offset !== undefined &&
-        node.position?.end.offset !== undefined) {
-      codeRegions.push({
-        start: node.position.start.offset,
-        end: node.position.end.offset,
-      });
-    }
-  });
-
-  // Find inline code spans
-  visit(ast, 'inlineCode', (node) => {
+  // Find fenced/indented code blocks and inline code spans in a single pass
+  visit(ast, ['code', 'inlineCode'], (node) => {
     if (node.position?.start.offset !== undefined &&
         node.position?.end.offset !== undefined) {
       codeRegions.push({
