@@ -27,6 +27,14 @@ async function getIgnore(): Promise<IgnoreFactory> {
 // Cache for .gitignore file content (or null if not found)
 const gitignoreCache = new Map<string, string[] | null>();
 
+// Cache for .git directory existence to avoid redundant I/O
+const gitDirExistenceCache = new Map<string, boolean>();
+
+// Cache for constructed ignore instances to avoid redundant parsing/allocations
+// Key is directory path
+type IgnoreInstance = ReturnType<Awaited<ReturnType<typeof getIgnore>>>;
+const ignoreInstanceCache = new Map<string, IgnoreInstance>();
+
 /**
  * TTY Dashboard for monitoring parallel command execution
  * Handles rendering stacked spinners and live output previews
@@ -487,6 +495,11 @@ function extractSymbol(content: string, symbolName: string): string {
  * Lazy-loads the ignore package on first use
  */
 async function loadGitignore(dir: string): Promise<ReturnType<Awaited<ReturnType<typeof getIgnore>>>> {
+  // Check cache for constructed instance
+  if (ignoreInstanceCache.has(dir)) {
+    return ignoreInstanceCache.get(dir)!;
+  }
+
   const ignore = await getIgnore();
   const ig = ignore();
 
@@ -525,13 +538,23 @@ async function loadGitignore(dir: string): Promise<ReturnType<Awaited<ReturnType
 
     // Stop at git root
     const gitDir = resolve(currentDir, ".git");
-    if (await Bun.file(gitDir).exists()) {
+
+    // Check cache for .git directory existence
+    let hasGit = gitDirExistenceCache.get(gitDir);
+    if (hasGit === undefined) {
+      hasGit = await Bun.file(gitDir).exists();
+      gitDirExistenceCache.set(gitDir, hasGit);
+    }
+
+    if (hasGit) {
       break;
     }
 
     currentDir = dirname(currentDir);
   }
 
+  // Cache the constructed instance
+  ignoreInstanceCache.set(dir, ig);
   return ig;
 }
 
