@@ -122,48 +122,43 @@ export function findSafeRanges(content: string): Range[] {
 }
 
 /**
- * Check if an index falls within any of the safe ranges
+ * Combined pattern to match all import types in a single pass.
+ * Uses named capture groups to identify which pattern matched.
+ *
+ * Groups:
+ * 1. fileImport: Matches @filepath (including globs, line ranges, symbols)
+ * 2. urlImport: Matches @url
+ * 3. commandImport: Matches !`command`
+ * 4. fenceImport: Matches executable code fences
  */
-function isInSafeRange(index: number, safeRanges: Array<{ start: number; end: number }>): boolean {
-  for (const range of safeRanges) {
-    if (index >= range.start && index < range.end) {
-      return true;
-    }
-  }
-  return false;
-}
+const COMBINED_PATTERN = new RegExp(
+  [
+    // Group: fileImport
+    // Matches @filepath (including globs, line ranges, symbols)
+    // Corresponds to FILE_IMPORT_PATTERN: /@(~?[./][^\s]+)/g
+    // We capture the path part as 'filePath'
+    `(?<fileImport>@(?<filePath>~?[./][^\\s]+))`,
 
-/**
- * Pattern to match @filepath imports (including globs, line ranges, and symbols)
- * Matches: @~/path/to/file.md, @./relative/path.md, @/absolute/path.md
- * Also: @./src/**\/*.ts, @./file.ts:10-50, @./file.ts#Symbol
- * The path continues until whitespace or end of line
- */
-const FILE_IMPORT_PATTERN = /@(~?[./][^\s]+)/g;
+    // Group: urlImport
+    // Matches @url
+    // Corresponds to URL_IMPORT_PATTERN: /@(https?:\/\/[^\s]+)/g
+    // We capture the url part as 'urlPath'
+    `(?<urlImport>@(?<urlPath>https?:\\/\\/[^\\s]+))`,
 
-/**
- * Pattern to match !`command` inlines with balanced backticks
- * Matches: !`any command here`, !``cmd with `backticks` ``
- * Supports commands containing backticks by using variable-length delimiters.
- * Capture group 1: The backtick delimiter (` or `` or ```)
- * Capture group 2: The command content
- */
-const COMMAND_INLINE_PATTERN = /!(`+)([\s\S]+?)\1/g;
+    // Group: commandImport
+    // Matches !`command`
+    // Corresponds to COMMAND_INLINE_PATTERN: /!(`+)([\s\S]+?)\1/g
+    // We capture the quote as 'cmdQuote' and content as 'cmdContent'
+    `(?<commandImport>!(?<cmdQuote>\`+)(?<cmdContent>[\\s\\S]+?)\\k<cmdQuote>)`,
 
-/**
- * Pattern to match @url imports
- * Matches: @https://example.com/path, @http://example.com/path
- * Does NOT match emails like foo@example.com (requires http:// or https://)
- * The URL continues until whitespace or end of line
- */
-const URL_IMPORT_PATTERN = /@(https?:\/\/[^\s]+)/g;
-
-/**
- * Pattern to match executable code fences
- * Matches: ```lang\n#!shebang\ncode\n```
- * Supports variable length fences.
- */
-const EXECUTABLE_FENCE_PATTERN = /(`{3,})(.*?)\n(#![^\n]+)\n([\s\S]*?)\1/g;
+    // Group: fenceImport
+    // Matches executable code fences
+    // Corresponds to EXECUTABLE_FENCE_PATTERN: /(`{3,})(.*?)\n(#![^\n]+)\n([\s\S]*?)\1/g
+    // We capture quote as 'fenceQuote', info as 'fenceInfo', shebang as 'fenceShebang', code as 'fenceCode'
+    `(?<fenceImport>(?<fenceQuote>\`{3,})(?<fenceInfo>.*?)\\n(?<fenceShebang>#![^\\n]+)\\n(?<fenceCode>[\\s\\S]*?)\\k<fenceQuote>)`,
+  ].join('|'),
+  'g'
+);
 
 /**
  * Check if a path contains glob characters
@@ -287,76 +282,81 @@ export function parseImports(content: string): ImportAction[] {
     unsafeStarts.add(0);
   }
 
-  // Parse file imports (includes globs, line ranges, symbols)
-  FILE_IMPORT_PATTERN.lastIndex = 0;
+  // Optimize safe range checking with a monotonic pointer
+  let rangeIndex = 0;
+  const numSafeRanges = safeRanges.length;
+
+  // Single pass over content using combined regex
+  COMBINED_PATTERN.lastIndex = 0;
   let match;
 
-  while ((match = FILE_IMPORT_PATTERN.exec(content)) !== null) {
-    // Only include imports that are in safe ranges (outside code blocks)
-    if (isInSafeRange(match.index, safeRanges) && match[1]) {
-      const action = parseFileImportPath(match[0], match[1], match.index);
-      actions.push(action);
-    }
-  }
+  while ((match = COMBINED_PATTERN.exec(content)) !== null) {
+    const { index, groups } = match;
+    if (!groups) continue;
 
-  // Parse URL imports
-  URL_IMPORT_PATTERN.lastIndex = 0;
-  while ((match = URL_IMPORT_PATTERN.exec(content)) !== null) {
-    // Only include imports that are in safe ranges (outside code blocks)
-    if (isInSafeRange(match.index, safeRanges) && match[1]) {
-      const urlAction: UrlImportAction = {
-        type: 'url',
-        url: match[1],
-        original: match[0],
-        index: match.index,
-      };
-      actions.push(urlAction);
-    }
-  }
+    const {
+      fileImport, filePath,
+      urlImport, urlPath,
+      commandImport, cmdContent,
+      fenceImport, fenceInfo, fenceShebang, fenceCode
+    } = groups;
 
-  // Parse command inlines (with balanced backtick support)
-  // match[1] = backtick delimiter, match[2] = command content
-  COMMAND_INLINE_PATTERN.lastIndex = 0;
-  while ((match = COMMAND_INLINE_PATTERN.exec(content)) !== null) {
-    // Only include imports that are in safe ranges (outside code blocks)
-    const commandContent = match[2];
-    if (isInSafeRange(match.index, safeRanges) && commandContent) {
-      const cmdAction: CommandImportAction = {
-        type: 'command',
-        command: commandContent,
-        original: match[0],
-        index: match.index,
-      };
-      actions.push(cmdAction);
-    }
-  }
-
-  // Parse executable code fences
-  // Must match a top-level code block (start of an unsafe gap)
-  EXECUTABLE_FENCE_PATTERN.lastIndex = 0;
-  while ((match = EXECUTABLE_FENCE_PATTERN.exec(content)) !== null) {
-    // Only process if the match aligns exactly with a known code block start
-    if (unsafeStarts.has(match.index)) {
-      const [fullMatch, fence, infoString, shebang, code] = match;
-      const language = (infoString ?? '').trim().split(/\s+/)[0] ?? ''; // Extract first word as language
-
-      if (shebang && code !== undefined) {
-        const action: ExecutableCodeFenceAction = {
-          type: 'executable_code_fence',
-          language: language || 'txt',
-          shebang,
-          code: code.trim(),
-          original: fullMatch,
-          index: match.index,
-        };
-        actions.push(action);
+    // Handle executable code fences (must start at an unsafe block boundary)
+    if (fenceImport) {
+      if (unsafeStarts.has(index)) {
+        const language = (fenceInfo ?? '').trim().split(/\s+/)[0] ?? '';
+        if (fenceShebang && fenceCode !== undefined) {
+          actions.push({
+            type: 'executable_code_fence',
+            language: language || 'txt',
+            shebang: fenceShebang,
+            code: fenceCode.trim(),
+            original: fenceImport,
+            index,
+          });
+        }
       }
+      continue;
+    }
+
+    // For other imports, check if they are in a safe range
+    // Advance monotonic pointer to find the relevant range
+    while (rangeIndex < numSafeRanges && safeRanges[rangeIndex]!.end <= index) {
+      rangeIndex++;
+    }
+
+    // Check if the current range covers the match
+    const isSafe = rangeIndex < numSafeRanges && index >= safeRanges[rangeIndex]!.start;
+
+    if (!isSafe) {
+      continue;
+    }
+
+    // Handle File Imports
+    if (fileImport && filePath) {
+      actions.push(parseFileImportPath(fileImport, filePath, index));
+    }
+    // Handle URL Imports
+    else if (urlImport && urlPath) {
+      actions.push({
+        type: 'url',
+        url: urlPath,
+        original: urlImport,
+        index,
+      });
+    }
+    // Handle Command Imports
+    else if (commandImport && cmdContent) {
+      actions.push({
+        type: 'command',
+        command: cmdContent,
+        original: commandImport,
+        index,
+      });
     }
   }
 
-  // Sort by index to maintain order
-  actions.sort((a, b) => a.index - b.index);
-
+  // Matches are already sorted by index because RegExp.exec returns them in order
   return actions;
 }
 
