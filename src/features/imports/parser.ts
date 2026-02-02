@@ -122,41 +122,18 @@ export function findSafeRanges(content: string): Range[] {
 }
 
 /**
- * Check if an index falls within any of the safe ranges
+ * Combined pattern to match imports and commands in a single pass.
+ *
+ * Groups:
+ * 1: URL Full Match (@https://...)
+ * 2: URL Content (https://...)
+ * 3: File Full Match (@./...)
+ * 4: File Content (./...)
+ * 5: Command Full Match (!`...`)
+ * 6: Command Backticks (` or `` etc) - used for backreference
+ * 7: Command Content
  */
-function isInSafeRange(index: number, safeRanges: Array<{ start: number; end: number }>): boolean {
-  for (const range of safeRanges) {
-    if (index >= range.start && index < range.end) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Pattern to match @filepath imports (including globs, line ranges, and symbols)
- * Matches: @~/path/to/file.md, @./relative/path.md, @/absolute/path.md
- * Also: @./src/**\/*.ts, @./file.ts:10-50, @./file.ts#Symbol
- * The path continues until whitespace or end of line
- */
-const FILE_IMPORT_PATTERN = /@(~?[./][^\s]+)/g;
-
-/**
- * Pattern to match !`command` inlines with balanced backticks
- * Matches: !`any command here`, !``cmd with `backticks` ``
- * Supports commands containing backticks by using variable-length delimiters.
- * Capture group 1: The backtick delimiter (` or `` or ```)
- * Capture group 2: The command content
- */
-const COMMAND_INLINE_PATTERN = /!(`+)([\s\S]+?)\1/g;
-
-/**
- * Pattern to match @url imports
- * Matches: @https://example.com/path, @http://example.com/path
- * Does NOT match emails like foo@example.com (requires http:// or https://)
- * The URL continues until whitespace or end of line
- */
-const URL_IMPORT_PATTERN = /@(https?:\/\/[^\s]+)/g;
+const COMBINED_IMPORT_PATTERN = /(@(https?:\/\/[^\s]+))|(@(~?[./][^\s]+))|(!(`+)([\s\S]+?)\6)/g;
 
 /**
  * Pattern to match executable code fences
@@ -287,47 +264,58 @@ export function parseImports(content: string): ImportAction[] {
     unsafeStarts.add(0);
   }
 
-  // Parse file imports (includes globs, line ranges, symbols)
-  FILE_IMPORT_PATTERN.lastIndex = 0;
+  // Optimize safe range lookup using a monotonic pointer
+  let safeRangeIndex = 0;
+  const numSafeRanges = safeRanges.length;
+
+  COMBINED_IMPORT_PATTERN.lastIndex = 0;
   let match;
 
-  while ((match = FILE_IMPORT_PATTERN.exec(content)) !== null) {
-    // Only include imports that are in safe ranges (outside code blocks)
-    if (isInSafeRange(match.index, safeRanges) && match[1]) {
-      const action = parseFileImportPath(match[0], match[1], match.index);
-      actions.push(action);
-    }
-  }
+  while ((match = COMBINED_IMPORT_PATTERN.exec(content)) !== null) {
+    const matchIndex = match.index;
 
-  // Parse URL imports
-  URL_IMPORT_PATTERN.lastIndex = 0;
-  while ((match = URL_IMPORT_PATTERN.exec(content)) !== null) {
-    // Only include imports that are in safe ranges (outside code blocks)
-    if (isInSafeRange(match.index, safeRanges) && match[1]) {
-      const urlAction: UrlImportAction = {
-        type: 'url',
-        url: match[1],
-        original: match[0],
-        index: match.index,
-      };
-      actions.push(urlAction);
+    // Advance safeRangeIndex to the first range that might contain the match
+    // We want the first range where range.end > matchIndex
+    while (safeRangeIndex < numSafeRanges && safeRanges[safeRangeIndex]!.end <= matchIndex) {
+      safeRangeIndex++;
     }
-  }
 
-  // Parse command inlines (with balanced backtick support)
-  // match[1] = backtick delimiter, match[2] = command content
-  COMMAND_INLINE_PATTERN.lastIndex = 0;
-  while ((match = COMMAND_INLINE_PATTERN.exec(content)) !== null) {
-    // Only include imports that are in safe ranges (outside code blocks)
-    const commandContent = match[2];
-    if (isInSafeRange(match.index, safeRanges) && commandContent) {
-      const cmdAction: CommandImportAction = {
-        type: 'command',
-        command: commandContent,
-        original: match[0],
-        index: match.index,
-      };
-      actions.push(cmdAction);
+    // Check if the current range contains the match
+    // matchIndex must be >= range.start
+    let isSafe = false;
+    if (safeRangeIndex < numSafeRanges) {
+      const range = safeRanges[safeRangeIndex]!;
+      if (matchIndex >= range.start) {
+        isSafe = true;
+      }
+    }
+
+    if (isSafe) {
+      // Dispatch based on capture groups
+      // 2: URL Content
+      // 4: File Content
+      // 7: Command Content
+
+      if (match[2]) { // URL Import
+        const urlAction: UrlImportAction = {
+          type: 'url',
+          url: match[2],
+          original: match[1]!, // Full URL match
+          index: matchIndex,
+        };
+        actions.push(urlAction);
+      } else if (match[4]) { // File Import
+        const action = parseFileImportPath(match[3]!, match[4], matchIndex);
+        actions.push(action);
+      } else if (match[7]) { // Command Import
+        const cmdAction: CommandImportAction = {
+          type: 'command',
+          command: match[7],
+          original: match[5]!, // Full Command match
+          index: matchIndex,
+        };
+        actions.push(cmdAction);
+      }
     }
   }
 

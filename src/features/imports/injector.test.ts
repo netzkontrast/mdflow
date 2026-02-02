@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect } from 'bun:test';
-import { injectImports, createResolvedImport } from './imports-injector';
+import { injectImports, createResolvedImport } from './injector';
 import type { ResolvedImport, ImportAction } from './imports-types';
 
 describe('injectImports', () => {
