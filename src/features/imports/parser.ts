@@ -122,41 +122,14 @@ export function findSafeRanges(content: string): Range[] {
 }
 
 /**
- * Check if an index falls within any of the safe ranges
+ * Combined pattern to match all imports in a single pass.
+ *
+ * Group 1: File/URL Content (starts with @).
+ *          Matches either @https://... or @./...
+ * Group 2: Command Backticks (e.g. ` or ``)
+ * Group 3: Command Content
  */
-function isInSafeRange(index: number, safeRanges: Array<{ start: number; end: number }>): boolean {
-  for (const range of safeRanges) {
-    if (index >= range.start && index < range.end) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Pattern to match @filepath imports (including globs, line ranges, and symbols)
- * Matches: @~/path/to/file.md, @./relative/path.md, @/absolute/path.md
- * Also: @./src/**\/*.ts, @./file.ts:10-50, @./file.ts#Symbol
- * The path continues until whitespace or end of line
- */
-const FILE_IMPORT_PATTERN = /@(~?[./][^\s]+)/g;
-
-/**
- * Pattern to match !`command` inlines with balanced backticks
- * Matches: !`any command here`, !``cmd with `backticks` ``
- * Supports commands containing backticks by using variable-length delimiters.
- * Capture group 1: The backtick delimiter (` or `` or ```)
- * Capture group 2: The command content
- */
-const COMMAND_INLINE_PATTERN = /!(`+)([\s\S]+?)\1/g;
-
-/**
- * Pattern to match @url imports
- * Matches: @https://example.com/path, @http://example.com/path
- * Does NOT match emails like foo@example.com (requires http:// or https://)
- * The URL continues until whitespace or end of line
- */
-const URL_IMPORT_PATTERN = /@(https?:\/\/[^\s]+)/g;
+const COMBINED_PATTERN = /@((?:https?:\/\/[^\s]+)|(?:~?[./][^\s]+))|!(`+)([\s\S]+?)\2/g;
 
 /**
  * Pattern to match executable code fences
@@ -287,47 +260,61 @@ export function parseImports(content: string): ImportAction[] {
     unsafeStarts.add(0);
   }
 
-  // Parse file imports (includes globs, line ranges, symbols)
-  FILE_IMPORT_PATTERN.lastIndex = 0;
+  // OPTIMIZATION: Use combined pattern for single-pass scanning
+  COMBINED_PATTERN.lastIndex = 0;
   let match;
+  let currentRangeIndex = 0; // Monotonic pointer for safe ranges
 
-  while ((match = FILE_IMPORT_PATTERN.exec(content)) !== null) {
-    // Only include imports that are in safe ranges (outside code blocks)
-    if (isInSafeRange(match.index, safeRanges) && match[1]) {
-      const action = parseFileImportPath(match[0], match[1], match.index);
-      actions.push(action);
+  while ((match = COMBINED_PATTERN.exec(content)) !== null) {
+    const index = match.index;
+
+    // Advance safe range pointer
+    // We want to find a range such that range.end > index
+    // safeRanges are sorted by start, so we just move forward
+    while (currentRangeIndex < safeRanges.length && safeRanges[currentRangeIndex]!.end <= index) {
+      currentRangeIndex++;
     }
-  }
 
-  // Parse URL imports
-  URL_IMPORT_PATTERN.lastIndex = 0;
-  while ((match = URL_IMPORT_PATTERN.exec(content)) !== null) {
-    // Only include imports that are in safe ranges (outside code blocks)
-    if (isInSafeRange(match.index, safeRanges) && match[1]) {
-      const urlAction: UrlImportAction = {
-        type: 'url',
-        url: match[1],
-        original: match[0],
-        index: match.index,
-      };
-      actions.push(urlAction);
+    // Check if we are in a safe range
+    let isSafe = false;
+    if (currentRangeIndex < safeRanges.length) {
+      const range = safeRanges[currentRangeIndex]!;
+      // We know range.end > index because of the while loop above
+      if (index >= range.start) {
+        isSafe = true;
+      }
     }
-  }
 
-  // Parse command inlines (with balanced backtick support)
-  // match[1] = backtick delimiter, match[2] = command content
-  COMMAND_INLINE_PATTERN.lastIndex = 0;
-  while ((match = COMMAND_INLINE_PATTERN.exec(content)) !== null) {
-    // Only include imports that are in safe ranges (outside code blocks)
-    const commandContent = match[2];
-    if (isInSafeRange(match.index, safeRanges) && commandContent) {
-      const cmdAction: CommandImportAction = {
-        type: 'command',
-        command: commandContent,
-        original: match[0],
-        index: match.index,
-      };
-      actions.push(cmdAction);
+    if (isSafe) {
+      if (match[1]) {
+        // File or URL import (Group 1)
+        const contentStr = match[1];
+
+        // Distinguish URL vs File
+        if (contentStr.startsWith('http')) {
+           const urlAction: UrlImportAction = {
+              type: 'url',
+              url: contentStr,
+              original: match[0],
+              index: index,
+            };
+            actions.push(urlAction);
+        } else {
+          // File import
+          const action = parseFileImportPath(match[0], contentStr, index);
+          actions.push(action);
+        }
+      } else if (match[3]) {
+        // Command import (Group 3 is content, Group 2 is backticks)
+        const commandContent = match[3];
+        const cmdAction: CommandImportAction = {
+            type: 'command',
+            command: commandContent,
+            original: match[0],
+            index: index,
+        };
+        actions.push(cmdAction);
+      }
     }
   }
 
