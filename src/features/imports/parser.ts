@@ -20,6 +20,9 @@ import type {
   ExecutableCodeFenceAction,
 } from './imports-types';
 
+// Singleton processor instance to avoid expensive re-instantiation
+const processor = unified().use(remarkParse);
+
 /**
  * Range type for code regions and safe ranges
  */
@@ -86,7 +89,6 @@ export function findSafeRanges(content: string): Range[] {
     }
   }
 
-  const processor = unified().use(remarkParse);
   const ast = processor.parse(content) as Root;
 
   // Collect all code regions (fenced + inline)
@@ -123,10 +125,21 @@ export function findSafeRanges(content: string): Range[] {
 
 /**
  * Check if an index falls within any of the safe ranges
+ * Uses binary search for O(log N) lookup.
  */
 function isInSafeRange(index: number, safeRanges: Array<{ start: number; end: number }>): boolean {
-  for (const range of safeRanges) {
-    if (index >= range.start && index < range.end) {
+  let low = 0;
+  let high = safeRanges.length - 1;
+
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const range = safeRanges[mid]!;
+
+    if (index >= range.end) {
+      low = mid + 1;
+    } else if (index < range.start) {
+      high = mid - 1;
+    } else {
       return true;
     }
   }
